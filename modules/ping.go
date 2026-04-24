@@ -66,4 +66,5 @@ func CheckRateLimit(senderID int64) bool {
 
 func init() {
 	rand.Seed(time.Now().UnixNano())
+	Register(&PingMod{})
 }

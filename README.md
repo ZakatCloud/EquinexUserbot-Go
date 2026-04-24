@@ -27,7 +27,7 @@ EquiDex UserBot — это легкий, быстрый и расширяемы�
 1. Клонируйте репозиторий:
 ```bash
 git clone https://github.com/ZakatCloud/EquinexUserbot-Go
-cd EquiDexUserbot-Go
+cd EquinexUserbot-Go
 ```
 
 2. Настройте Telegram API:

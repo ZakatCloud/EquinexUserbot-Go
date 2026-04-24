@@ -4,12 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strconv"
+	"plugin"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gotd/td/telegram"
-	"github.com/joho/godotenv"
+	"github.com/gotd/td/tg"
 )
 
 const Version = "2.0.0"
@@ -19,22 +20,6 @@ var (
 	apiHash string
 )
 
-func LoadEnv() {
-	godotenv.Load()
-	if id := os.Getenv("API_ID"); id != "" {
-		if parsed, err := strconv.Atoi(id); err == nil {
-			apiID = parsed
-		}
-	}
-	if hash := os.Getenv("API_HASH"); hash != "" {
-		apiHash = hash
-	}
-}
-
-func GetAPICreds() (int, string) {
-	return apiID, apiHash
-}
-
 type ReplyFunc func(ctx context.Context, text string) error
 
 type BotMessage struct {
@@ -42,6 +27,7 @@ type BotMessage struct {
 	Text      string
 	ChatID    int64
 	SenderID  int64
+	PeerID    tg.PeerClass
 	Date      int64
 	Client    *telegram.Client
 	ReplyFunc ReplyFunc
@@ -54,23 +40,6 @@ func (m *BotMessage) Reply(ctx context.Context, text string) error {
 	return nil
 }
 
-var msgPool = sync.Pool{
-	New: func() interface{} {
-		return &BotMessage{}
-	},
-}
-
-func GetMessage() *BotMessage {
-	return msgPool.Get().(*BotMessage)
-}
-
-func PutMessage(m *BotMessage) {
-	m.Client = nil
-	m.Text = ""
-	m.ReplyFunc = nil
-	msgPool.Put(m)
-}
-
 type Module interface {
 	GetName() string
 	GetCommands() []string
@@ -78,26 +47,42 @@ type Module interface {
 }
 
 type ModuleRegistry struct {
-	mu       sync.RWMutex
-	modules  map[string]Module
-	stats    map[string]int
-	loaded   map[string]bool
+	mu      sync.RWMutex
+	modules map[string]Module
+	stats   map[string]int
 }
 
 var registry = &ModuleRegistry{
 	modules: make(map[string]Module),
 	stats:   make(map[string]int),
-	loaded:  make(map[string]bool),
+}
+
+var (
+	registerHook func(Module)
+	muRegister   sync.Once
+)
+
+func SetRegisterHook(h func(Module)) {
+	registerHook = h
 }
 
 func Register(m Module) {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	registry.modules[m.GetName()] = m
-	if _, ok := registry.stats[m.GetName()]; !ok {
-		registry.stats[m.GetName()] = 0
+
+	if m == nil {
+		return
 	}
-	registry.loaded[m.GetName()] = true
+
+	name := m.GetName()
+	if name == "" {
+		return
+	}
+
+	registry.modules[name] = m
+	if _, ok := registry.stats[name]; !ok {
+		registry.stats[name] = 0
+	}
 }
 
 func GetModule(name string) Module {
@@ -116,22 +101,6 @@ func GetAllModules() map[string]Module {
 	return mods
 }
 
-func GetStats() map[string]int {
-	registry.mu.RLock()
-	defer registry.mu.RUnlock()
-	stats := make(map[string]int, len(registry.stats))
-	for k, v := range registry.stats {
-		stats[k] = v
-	}
-	return stats
-}
-
-func IncStat(name string) {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	registry.stats[name]++
-}
-
 func ModuleCount() int {
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
@@ -146,66 +115,104 @@ func ReloadModule(name string) bool {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 
-	if _, ok := registry.modules[name]; ok {
+	_, ok := registry.modules[name]
+	if ok {
 		delete(registry.modules, name)
-		delete(registry.loaded, name)
+		delete(registry.stats, name)
+		return true
 	}
-
 	return false
 }
 
 func ReloadAll() {
 	registry.mu.Lock()
 	registry.modules = make(map[string]Module)
-	registry.loaded = make(map[string]bool)
+	registry.stats = make(map[string]int)
 	registry.mu.Unlock()
-
-	LoadAll()
 }
+
+func LoadAll() {}
+
+var (
+	lastCheck   int64
+	checkedDirs = make(map[string]int64)
+	muCheck     sync.Mutex
+)
 
 func CheckNewModules() {
-	registry.mu.RLock()
-	loaded := make(map[string]bool)
-	for k, v := range registry.loaded {
-		loaded[k] = v
+	muCheck.Lock()
+	defer muCheck.Unlock()
+
+	now := time.Now().UnixMilli()
+	if now-lastCheck < 5000 {
+		return
 	}
-	registry.mu.RUnlock()
+	lastCheck = now
 
-	_ = loaded
-}
-
-func LoadAll() {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-
-	if len(registry.modules) > 0 {
+	dir := GetModulesDir()
+	files, err := os.ReadDir(dir)
+	if err != nil {
 		return
 	}
 
-	Register(&HelpMod{})
-	Register(&PingMod{})
-	Register(&PasswordMod{})
-	Register(&FactMod{})
-	Register(NewWeatherMod())
-	Register(&UrbanMod{})
-	Register(&MagicBallMod{})
-	Register(&SendMod{})
-	Register(&PDFMod{})
-	Register(NewTimeMod())
-	Register(&ShortLinkMod{})
-	Register(&TranslateMod{})
-	Register(&RemindsMod{})
-	Register(&NotesMod{})
-	Register(&SettingsMod{})
-	Register(&ProfileMod{})
-	Register(&WhoisMod{})
-	Register(&CalculatorMod{})
-	Register(&BaseMod{})
+	for _, f := range files {
+		if f.IsDir() && !strings.HasPrefix(f.Name(), ".") {
+			modPath := filepath.Join(dir, f.Name())
+			info, _ := os.Stat(modPath)
+			if info != nil {
+				mt := info.ModTime().UnixMilli()
+				key := f.Name()
+				if t, ok := checkedDirs[key]; !ok || t < mt {
+					checkedDirs[key] = mt
+				}
+			}
+		}
+	}
+}
+
+func LoadExternalModules() {
+	dir := GetModulesDir()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+
+	for _, f := range files {
+		if f.IsDir() && !strings.HasPrefix(f.Name(), ".") {
+			soPath := filepath.Join(dir, f.Name(), f.Name()+".so")
+			if _, err := os.Stat(soPath); err == nil {
+				loadPlugin(soPath)
+			}
+		}
+	}
+}
+
+func loadPlugin(path string) {
+	p, err := plugin.Open(path)
+	if err != nil {
+		return
+	}
+
+	sym, err := p.Lookup("Module")
+	if err != nil {
+		return
+	}
+
+	if m, ok := sym.(Module); ok {
+		Register(m)
+	}
 }
 
 func GetModulesDir() string {
-	dir, _ := os.Getwd()
-	return filepath.Join(dir, "modules")
+	if dir := os.Getenv("MODULES_DIR"); dir != "" {
+		return dir
+	}
+	exe, _ := os.Executable()
+	if exe != "" {
+		return filepath.Join(filepath.Dir(exe), "modules")
+	}
+	wd, _ := os.Getwd()
+	return filepath.Join(wd, "modules")
 }
 
 func IsOwner(senderID, botUserID int64) bool {
@@ -215,3 +222,17 @@ func IsOwner(senderID, botUserID int64) bool {
 func Lower(text string) string {
 	return strings.ToLower(strings.TrimSpace(text))
 }
+
+func init() {
+	RegisterHook(func(m Module) {
+		Register(m)
+	})
+}
+
+func RegisterHook(h func(Module)) {
+	muRegister.Do(func() {
+		RegisterAll()
+	})
+}
+
+func RegisterAll() {}

@@ -25,7 +25,7 @@ import (
 
 const (
 	BotName     = "EquiDex UserBot"
-	Version   = "2.0.0"
+	Version     = "2.0.0"
 	SessionFile = "session.txt"
 )
 
@@ -33,15 +33,15 @@ var (
 	apiID       int
 	apiHash     string
 	botUserID   int64
-	startTime  int64
-	phone      string
-	password   string
-
+	startTime   int64
+	phone       string
+	password    string
+	ownerID     int64
+	ownerSet    bool
 	moduleStats = make(map[string]int)
 	statsMu     sync.RWMutex
-
-	rateLimits = make(map[int64][]int64)
-	rateMu    sync.RWMutex
+	rateLimits  = make(map[int64][]int64)
+	rateMu      sync.RWMutex
 )
 
 func main() {
@@ -66,36 +66,31 @@ func main() {
 	}
 
 	if apiID == 0 || apiHash == "" {
-		fmt.Println("❌ Error: API_ID and API_HASH required")
+		fmt.Println("Error: API_ID and API_HASH required")
 		os.Exit(1)
 	}
+
+	startTime = time.Now().UnixMilli()
+fmt.Printf("[%s] Starting %s v%s\n", time.Now().Format("15:04:05"), BotName, Version)
+
+	modules.LoadAll()
 
 	reader := bufio.NewReader(os.Stdin)
 
 	hasValidSession := false
 	if data, err := os.ReadFile(SessionFile); err == nil && len(data) > 0 {
-		fmt.Printf("[SESSION] Session file found (%d bytes)\n", len(data))
 		hasValidSession = true
-	} else {
-		fmt.Println("[SESSION] No valid session file")
 	}
 
 	if !hasValidSession {
-		fmt.Print("📱 Phone (+xxx): ")
+		fmt.Print("Phone (+xxx): ")
 		phoneNumber, _ := reader.ReadString('\n')
 		phone = strings.TrimSpace(phoneNumber)
 
-		fmt.Print("🔑 Password (optional): ")
+		fmt.Print("Password (optional): ")
 		passwordInput, _ := reader.ReadString('\n')
 		password = strings.TrimSpace(passwordInput)
-	} else {
-		fmt.Println("[SESSION] Will attempt to use existing session")
 	}
-
-	startTime = time.Now().UnixMilli()
-
-	fmt.Printf("[%s] 🤖 %s v%s initializing...\n",
-		time.Now().Format("2006-01-02T15:04:05"), BotName, Version)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -104,7 +99,7 @@ func main() {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		fmt.Println("\n[!] Shutting down...")
+		fmt.Println("\nShutting down...")
 		cancel()
 	}()
 
@@ -112,51 +107,38 @@ func main() {
 		Path: SessionFile,
 	}
 
-dispatcher := tg.NewUpdateDispatcher()
-
-	fmt.Println("🔧 Creating client...")
-
+	dispatcher := tg.NewUpdateDispatcher()
 	client := telegram.NewClient(apiID, apiHash, telegram.Options{
 		SessionStorage: sessionStorage,
 		UpdateHandler:  dispatcher,
 	})
 
-	fmt.Println("🛰 Setting up dispatcher...")
-
-	fmt.Println("🚀 Запуск клиента...")
-	fmt.Println("[DEBUG] Dispatcher handler registered, about to call client.Run...")
-	
 	dispatcher.OnNewMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewMessage) error {
-		fmt.Println("[DEBUG] Dispatcher received message")
-		fmt.Printf("[DEBUG] Received message update: %+v\n", update)
-		
 		msg, ok := update.Message.(*tg.Message)
-		if !ok {
+		if !ok || msg.Message == "" {
 			return nil
 		}
 
-		if msg.Message == "" {
-			return nil
+		var senderID int64 = 0
+
+		if msg.FromID != nil {
+			if pu, ok := msg.FromID.(*tg.PeerUser); ok {
+				senderID = int64(pu.UserID)
+			}
 		}
 
-		senderID := extractUserID(msg)
-		
-		me, err := client.Self(ctx)
-		if err != nil {
-			fmt.Printf("[DEBUG] Could not get self: %v\n", err)
-			return nil
-		}
-		ownerID := me.ID
-
-		if senderID == 0 {
-			senderID = ownerID
+		if senderID == 0 && len(e.Users) > 0 {
+			for _, u := range e.Users {
+				if u != nil {
+					senderID = int64(u.ID)
+					break
+				}
+			}
 		}
 
 		text := strings.ToLower(strings.TrimSpace(msg.Message))
-		fmt.Printf("[📨] From: %d (owner: %d), Text: %s\n", senderID, ownerID, text)
 
-		if senderID != ownerID {
-			fmt.Printf("[DEBUG] Ignored - ownerID: %d, senderID: %d\n", ownerID, senderID)
+		if senderID != ownerID && senderID != 0 {
 			return nil
 		}
 
@@ -167,70 +149,54 @@ dispatcher := tg.NewUpdateDispatcher()
 		handled := handleModuleMessage(ctx, client, msg, text)
 
 		if !handled {
-			if text == "modules" || text == "модули" {
+			switch {
+			case text == "modules" || text == "модули":
 				showModules(ctx, client, msg)
-				handled = true
-			} else if strings.HasPrefix(text, "reload ") {
-				name := strings.TrimPrefix(text, "reload ")
-				reloadModule(ctx, client, msg, name)
-				handled = true
-			} else if text == "reload all" || text == "перезагрузить все" {
+			case strings.HasPrefix(text, "reload "):
+				reloadModule(ctx, client, msg, strings.TrimPrefix(text, "reload "))
+			case text == "reload all" || text == "перезагрузить все":
 				reloadAllModules(ctx, client, msg)
-				handled = true
-			} else if text == "stats" || text == "статистика" {
+			case text == "stats" || text == "статистика":
 				showStats(ctx, client, msg)
-				handled = true
-			} else if text == "help" || text == "помощь" || text == "/start" {
+			case text == "help" || text == "помощь" || text == "/start":
 				showHelp(ctx, client, msg)
-				handled = true
 			}
 		}
 
 		return nil
 	})
 
-	codePrompt := func(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
-		fmt.Print("📲 Code: ")
-		code, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(code), nil
-	}
+	fmt.Println("Starting client...")
 
 	if err := client.Run(ctx, func(ctx context.Context) error {
 		authClient := client.Auth()
 
 		status, err := authClient.Status(ctx)
 		if err != nil {
-			fmt.Printf("❌ Auth status error: %v\n", err)
-			return err
+			return fmt.Errorf("auth status error: %w", err)
 		}
 
 		if !status.Authorized {
-			fmt.Println("[!] Need authentication...")
-
 			if phone == "" {
 				reader := bufio.NewReader(os.Stdin)
-				fmt.Print("📱 Phone (+xxx): ")
+				fmt.Print("Phone (+xxx): ")
 				phoneNumber, _ := reader.ReadString('\n')
 				phone = strings.TrimSpace(phoneNumber)
 
-				fmt.Print("🔑 Password (optional): ")
+				fmt.Print("Password (optional): ")
 				passwordInput, _ := reader.ReadString('\n')
 				password = strings.TrimSpace(passwordInput)
 			}
 
 			code, err := authClient.SendCode(ctx, phone, auth.SendCodeOptions{})
 			if err != nil {
-				return fmt.Errorf("failed to send code: %w", err)
+				return fmt.Errorf("send code failed: %w", err)
 			}
 			sentCode := code.(*tg.AuthSentCode)
 
-			receivedCode, err := codePrompt(ctx, sentCode)
-			if err != nil {
-				return fmt.Errorf("code prompt error: %w", err)
-			}
+			fmt.Print("Code: ")
+			receivedCode, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			receivedCode = strings.TrimSpace(receivedCode)
 
 			_, err = authClient.SignIn(ctx, phone, receivedCode, sentCode.PhoneCodeHash)
 			if err != nil {
@@ -243,114 +209,73 @@ dispatcher := tg.NewUpdateDispatcher()
 					return fmt.Errorf("sign in failed: %w", err)
 				}
 			}
-
-			fmt.Println("[✅] Authentication successful!")
-} else {
-			fmt.Println("[💾] Using saved session")
 		}
 
-fmt.Println("📡 Connecting to Telegram...")
-	
-	var me *tg.User
-	var selfErr error
-	
-	fmt.Println("📥 Getting self info...")
+		selfCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 
-	me, selfErr = client.Self(ctx)
-	if selfErr != nil {
-		fmt.Printf("❌ Failed to get self: %v\n", selfErr)
-		fmt.Println("💡 Deleting session and retrying with new auth...")
-		os.Remove(SessionFile)
-		hasValidSession = false
-		
-		authClient := client.Auth()
-		if phone == "" {
-			reader := bufio.NewReader(os.Stdin)
-			fmt.Print("📱 Phone (+xxx): ")
-			phoneNumber, _ := reader.ReadString('\n')
-			phone = strings.TrimSpace(phoneNumber)
-			fmt.Print("🔑 Password (optional): ")
-			passwordInput, _ := reader.ReadString('\n')
-			password = strings.TrimSpace(passwordInput)
+		me, err := client.Self(selfCtx)
+		if err != nil {
+			me, err = client.Self(ctx)
 		}
-		
-		code, codeErr := authClient.SendCode(ctx, phone, auth.SendCodeOptions{})
-		if codeErr != nil {
-			return fmt.Errorf("failed to send code: %w", codeErr)
-		}
-		sentCode := code.(*tg.AuthSentCode)
-		
-		fmt.Print("📲 Code: ")
-		receivedCode, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		receivedCode = strings.TrimSpace(receivedCode)
-		
-		_, signInErr := authClient.SignIn(ctx, phone, receivedCode, sentCode.PhoneCodeHash)
-		if signInErr != nil {
-			if password != "" {
-				_, signInErr = authClient.Password(ctx, password)
-				if signInErr != nil {
-					return fmt.Errorf("password failed: %w", signInErr)
-				}
-			} else {
-				return fmt.Errorf("sign in failed: %w", signInErr)
+		if err != nil {
+			if _, sErr := os.Stat(SessionFile); sErr == nil {
+				os.Remove(SessionFile)
 			}
+			return fmt.Errorf("get self failed: %w", err)
 		}
-		fmt.Println("[✅] Auth OK")
-	}
-	
-	botUserID = me.ID
-	fmt.Printf("[%s] ✅ Connected as: %s (@%s) [ID: %d]\n",
-		time.Now().Format("2006-01-02T15:04:05"), me.FirstName, me.Username, me.ID)
+
+		botUserID = me.ID
+		ownerID = int64(me.ID)
+		ownerSet = true
+
+		fmt.Printf("[%s] Connected as: %s (%s)\n",
+			time.Now().Format("15:04:05"), me.FirstName, me.Username)
 
 		modules.LoadAll()
-		fmt.Printf("[%s] 📦 Modules loaded: %d\n",
-			time.Now().Format("2006-01-02T15:04:05"), modules.GetModuleCount())
+		fmt.Printf("[%s] Loaded %d modules\n",
+			time.Now().Format("15:04:05"), modules.GetModuleCount())
 
-		fmt.Printf("\n[%s] ✅ %s v%s ready!\n",
-			time.Now().Format("2006-01-02T15:04:05"), BotName, Version)
-
-		go startModuleWatcher(ctx, client)
+		fmt.Printf("[%s] %s v%s ready!\n", time.Now().Format("15:04:05"), BotName, Version)
 
 		<-ctx.Done()
 		return nil
 	}); err != nil {
-		fmt.Printf("❌ Fatal: %v\n", err)
+		fmt.Printf("Fatal: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func extractUserID(msg *tg.Message) int64 {
-	if msg.FromID == nil {
-		return 0
-	}
 	if pu, ok := msg.FromID.(*tg.PeerUser); ok {
+		return int64(pu.UserID)
+	}
+	if pu, ok := msg.PeerID.(*tg.PeerUser); ok {
 		return int64(pu.UserID)
 	}
 	return 0
 }
 
 func extractChatID(peer tg.PeerClass) int64 {
-	if pu, ok := peer.(*tg.PeerUser); ok {
-		return int64(pu.UserID)
-	}
-	if pc, ok := peer.(*tg.PeerChat); ok {
-		return int64(pc.ChatID)
-	}
-	if pch, ok := peer.(*tg.PeerChannel); ok {
-		return -int64(pch.ChannelID)
+	switch p := peer.(type) {
+	case *tg.PeerUser:
+		return int64(p.UserID)
+	case *tg.PeerChat:
+		return int64(p.ChatID)
+	case *tg.PeerChannel:
+		return -int64(p.ChannelID)
 	}
 	return 0
 }
 
 func getInputPeer(peer tg.PeerClass) tg.InputPeerClass {
-	if pu, ok := peer.(*tg.PeerUser); ok {
-		return &tg.InputPeerUser{UserID: pu.UserID, AccessHash: 0}
-	}
-	if pc, ok := peer.(*tg.PeerChat); ok {
-		return &tg.InputPeerChat{ChatID: pc.ChatID}
-	}
-	if pch, ok := peer.(*tg.PeerChannel); ok {
-		return &tg.InputPeerChannel{ChannelID: pch.ChannelID, AccessHash: 0}
+	switch p := peer.(type) {
+	case *tg.PeerUser:
+		return &tg.InputPeerUser{UserID: p.UserID, AccessHash: 0}
+	case *tg.PeerChat:
+		return &tg.InputPeerChat{ChatID: p.ChatID}
+	case *tg.PeerChannel:
+		return &tg.InputPeerChannel{ChannelID: p.ChannelID, AccessHash: 0}
 	}
 	return nil
 }
@@ -358,7 +283,7 @@ func getInputPeer(peer tg.PeerClass) tg.InputPeerClass {
 func handleModuleMessage(ctx context.Context, client *telegram.Client, msg *tg.Message, text string) bool {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Printf("[PANIC RECOVERED] in handleModuleMessage: %v\n", r)
+			fmt.Printf("[PANIC] handleModuleMessage: %v\n", r)
 		}
 	}()
 
@@ -378,6 +303,7 @@ func handleModuleMessage(ctx context.Context, client *telegram.Client, msg *tg.M
 		Text:      msg.Message,
 		ChatID:    extractChatID(msg.PeerID),
 		SenderID:  extractUserID(msg),
+		PeerID:    msg.PeerID,
 		Date:      time.Now().UnixMilli(),
 		Client:    client,
 		ReplyFunc: replyFunc,
@@ -389,15 +315,14 @@ func handleModuleMessage(ctx context.Context, client *telegram.Client, msg *tg.M
 		func(n string, m modules.Module) {
 			defer func() {
 				if r := recover(); r != nil {
-					fmt.Printf("[PANIC RECOVERED] in module %s: %v\n", n, r)
+					fmt.Printf("[PANIC] module %s: %v\n", n, r)
 				}
 			}()
-			h, err := m.HandleMessage(ctx, botMsg, text)
-			if err == nil && h {
+			if h, err := m.HandleMessage(ctx, botMsg, text); err == nil && h {
+				handled = true
 				statsMu.Lock()
 				moduleStats[n]++
 				statsMu.Unlock()
-				handled = true
 			}
 		}(name, mod)
 	}
@@ -405,13 +330,12 @@ func handleModuleMessage(ctx context.Context, client *telegram.Client, msg *tg.M
 }
 
 func showModules(ctx context.Context, client *telegram.Client, msg *tg.Message) {
-	text := "📦 Modules:\n\n"
+	text := "Modules:\n\n"
 	allMods := modules.GetAllModules()
 	for name, mod := range allMods {
-		cmds := mod.GetCommands()
-		text += fmt.Sprintf("%s - %d commands\n", name, len(cmds))
+		text += fmt.Sprintf("- %s (%d commands)\n", name, len(mod.GetCommands()))
 	}
-	text += fmt.Sprintf("\nTotal: %d modules", len(allMods))
+	text += fmt.Sprintf("\nTotal: %d", len(allMods))
 
 	sender := message.NewSender(client.API())
 	peer := getInputPeer(msg.PeerID)
@@ -421,26 +345,17 @@ func showModules(ctx context.Context, client *telegram.Client, msg *tg.Message) 
 }
 
 func showHelp(ctx context.Context, client *telegram.Client, msg *tg.Message) {
-	text := fmt.Sprintf("🤖 %s v%s\n\n", BotName, Version)
-	text += "Commands:\n\n"
+	text := fmt.Sprintf("%s v%s\n\nModules:\n\n", BotName, Version)
 
 	allMods := modules.GetAllModules()
 	for _, mod := range allMods {
 		cmds := mod.GetCommands()
 		if len(cmds) > 0 {
-			text += fmt.Sprintf("📦 %s:\n", mod.GetName())
-			for _, cmd := range cmds {
-				text += fmt.Sprintf("  • %s\n", cmd)
-			}
-			text += "\n"
+			text += fmt.Sprintf("%s: %s\n", mod.GetName(), strings.Join(cmds, ", "))
 		}
 	}
 
-	text += "System:\n"
-	text += "• modules - module list\n"
-	text += "• reload [name] - reload module\n"
-	text += "• reload all - reload all\n"
-	text += "• stats - usage statistics"
+	text += "\nSystem: modules, reload, stats, help"
 
 	sender := message.NewSender(client.API())
 	peer := getInputPeer(msg.PeerID)
@@ -453,17 +368,17 @@ func showStats(ctx context.Context, client *telegram.Client, msg *tg.Message) {
 	statsMu.RLock()
 	defer statsMu.RUnlock()
 
-	text := "📊 Statistics:\n\n"
+	text := "Statistics:\n\n"
 	for name, count := range moduleStats {
-		text += fmt.Sprintf("• %s: %d\n", name, count)
+		text += fmt.Sprintf("- %s: %d\n", name, count)
 	}
 
 	uptime := time.Now().UnixMilli() - startTime
-	hours := uptime / 3600000
-	mins := (uptime % 3600000) / 60000
+	h := uptime / 3600000
+	m := (uptime % 3600000) / 60000
 
-	text += fmt.Sprintf("\n⏱ Uptime: %dh %dm", hours, mins)
-	text += fmt.Sprintf("\n📦 Modules: %d", modules.GetModuleCount())
+	text += fmt.Sprintf("\nUptime: %dh %dm\n", h, m)
+	text += fmt.Sprintf("Modules: %d", modules.GetModuleCount())
 
 	sender := message.NewSender(client.API())
 	peer := getInputPeer(msg.PeerID)
@@ -474,7 +389,7 @@ func showStats(ctx context.Context, client *telegram.Client, msg *tg.Message) {
 
 func reloadModule(ctx context.Context, client *telegram.Client, msg *tg.Message, name string) {
 	success := modules.ReloadModule(name)
-	text := fmt.Sprintf("%s Reloaded: %s", map[bool]string{true: "✅", false: "❌"}[success], name)
+	text := fmt.Sprintf("%s Module reloaded: %s", map[bool]string{true: "OK", false: "FAIL"}[success], name)
 
 	sender := message.NewSender(client.API())
 	peer := getInputPeer(msg.PeerID)
@@ -485,7 +400,7 @@ func reloadModule(ctx context.Context, client *telegram.Client, msg *tg.Message,
 
 func reloadAllModules(ctx context.Context, client *telegram.Client, msg *tg.Message) {
 	modules.ReloadAll()
-	text := fmt.Sprintf("✅ Reloaded %d modules", modules.GetModuleCount())
+	text := fmt.Sprintf("OK. %d modules loaded", modules.GetModuleCount())
 
 	sender := message.NewSender(client.API())
 	peer := getInputPeer(msg.PeerID)
@@ -511,18 +426,4 @@ func checkRateLimit(senderID int64) bool {
 	}
 	rateLimits[senderID] = append(recent, now)
 	return true
-}
-
-func startModuleWatcher(ctx context.Context, client *telegram.Client) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			modules.CheckNewModules()
-		}
-	}
 }
